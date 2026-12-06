@@ -40,4 +40,4 @@ Model、Thinking 和权限模式来自原生广告与设置回执。权限模式
 
 从委派卡片打开子会话可只读查看其 `messages.jsonl` 中的用户与助手文本、推理、工具调用及结果和上下文压缩标记。插件使用父 Session 记录的规范数据根（包括会话级覆盖），核对工作目录和直属关系。SQLite 主库与子会话查询使用同一规则：没有 WAL（预写日志）等附属文件时才用不可变只读模式；存在附属文件时用普通只读模式读取尚未合并到主文件的记录。若活动数据库中还查不到子会话目录，仅在当前 ACP Session 已验证直属关联并报告创建时间时，才按该时间核实目录和 manifest。原生通知触发合并后的 transcript 刷新，不轮询存储。此入口不会启动子会话或写入原生存储，不支持发送消息、恢复或停止子会话。
 
-当前未提供无人值守执行、Fork、回滚、会话导入或自主 Turn。MiniMax Code `0.7.1` 的 ACP Fork 只能复制当前 Session，并校验工作目录，接口没有指定历史 Turn 的检查点。接收委派所需的普通 Prompt、审批和提问回落已经验证，多成员端到端委派尚未验证。
+无人值守创建策略 `unattended-full-access` 会选择并核对原生 `bypassPermissions`（仅作用于当前 ACP 子进程），并在 `nativeRef.locator` 中记录 `executionPolicy: "unattended-full-access"`；若显式指定其他权限模式或运行期间试图降级则返回 `invalidRequest`，若原生未广告或未确认 `bypassPermissions` 则返回 `unsupported`。由于原生权限模式仅作用于当前子进程，`resume` 会为无人值守会话重新核对 `bypassPermissions`（普通会话也会恢复 Host 传入的已广告权限模式提示）。新会话在首轮持久 Turn 写入本地存储后即发布 `nativeRef`。当前未提供 Fork、回滚、会话导入或自主 Turn。MiniMax Code `0.7.1` 的 ACP Fork 只能复制当前 Session，并校验工作目录，接口没有指定历史 Turn 的检查点。接收委派所需的普通 Prompt、审批和提问回落已经验证，多成员端到端委派尚未验证。

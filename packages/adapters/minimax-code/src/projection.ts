@@ -57,25 +57,40 @@ export function fileChangeItem(id: string, changes: HostFileChange[]): HostItem 
   };
 }
 
-export function toolItems(id: string, update: Record<string, unknown>, cwd: string): HostItem[] {
+export function toolItems(
+  id: string,
+  update: Record<string, unknown>,
+  cwd: string,
+  fixedType?: "commandExecution" | "toolExecution",
+): HostItem[] {
   const input = record(update.rawInput);
   const raw = record(update.rawOutput);
   const details = record(raw?.details);
   const processOutput = record(details?.processOutput);
   const toolOutput = output(update.content) ?? output(raw?.content);
   const items: HostItem[] = [];
-  if (update.kind === "execute" && typeof input?.command === "string") {
+  const isCommand =
+    fixedType === "commandExecution" || (fixedType === undefined && update.kind === "execute");
+  if (isCommand) {
     const streams = [processOutput?.stdout, processOutput?.stderr].filter(
       (value): value is string => typeof value === "string" && value !== "",
     );
     const text = streams.length
       ? streams.join("\n")
       : toolOutput?.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+    const command =
+      typeof input?.command === "string" && input.command !== ""
+        ? input.command
+        : nativeId(update.title)
+          ? update.title
+          : nativeId(update.name)
+            ? update.name
+            : "Command";
     items.push({
       type: "commandExecution",
       itemId: itemId("tool", id),
-      command: input.command,
-      cwd: typeof input.cwd === "string" ? input.cwd : cwd,
+      command,
+      cwd: typeof input?.cwd === "string" ? input.cwd : cwd,
       ...(text === undefined ? {} : { output: text }),
       ...(processOutput?.stdoutTruncated === true || processOutput?.stderrTruncated === true
         ? { outputTruncated: true }

@@ -17,7 +17,7 @@ import {
 } from "@codexhost/shared-contracts";
 import { AcpTransport } from "./acp-transport.js";
 import { capabilities, Configuration } from "./configuration.js";
-import { readHistory, validateSessionRef } from "./history.js";
+import { readHistory, sessionIsUnattended, validateSessionRef } from "./history.js";
 import { cliVersion, dataRoot, resolveMiniMaxCode } from "./installation.js";
 import {
   failure,
@@ -214,8 +214,15 @@ export class MiniMaxCodeAdapter implements HarnessAdapter {
           "MiniMax Code does not support this Session operation",
         );
       }
-      if (input.kind === "create" && input.executionPolicy === "unattended-full-access") {
-        throw new MiniMaxError("unsupported", "MiniMax Code does not support unattended execution");
+      const unattended =
+        input.kind === "create"
+          ? input.executionPolicy === "unattended-full-access"
+          : sessionIsUnattended(input.nativeRef);
+      if (unattended && input.permissionModeId && input.permissionModeId !== "bypassPermissions") {
+        throw new MiniMaxError(
+          "invalidRequest",
+          "MiniMax Code unattended execution requires the bypassPermissions Permission Mode",
+        );
       }
       const env = { ...this.environment, ...input.environment };
       const cwd = workspace(input.cwd);

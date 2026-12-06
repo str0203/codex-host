@@ -70,6 +70,9 @@ const configOptions = () => [
     options: [
       { value: "default", name: "Ask" },
       { value: "auto", name: "Auto" },
+      ...(existsSync("bypass-permission")
+        ? [{ value: "bypassPermissions", name: "Full access" }]
+        : []),
     ],
   },
 ];
@@ -479,7 +482,13 @@ if (process.argv.includes("--version")) {
           break;
         }
         if (params.configId === "model") model = params.value;
-        else mode = params.value;
+        else if (!(
+          params.configId === "permissionMode" &&
+          params.value === "bypassPermissions" &&
+          existsSync("unconfirmed-bypass")
+        )) {
+          mode = params.value;
+        }
         result(id, { configOptions: configOptions() });
         break;
       case "session/prompt": {
@@ -569,6 +578,77 @@ if (process.argv.includes("--version")) {
                 }
               : { code: -32602, message: "A prompt is already active for this session." };
           send({ id, error });
+          break;
+        }
+        if (input === "streaming bash") {
+          update({
+            sessionUpdate: "tool_call",
+            toolCallId: "bash-stream",
+            name: "bash",
+            title: "bash",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: '{"command": "echo',
+          });
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "bash-stream",
+            status: "in_progress",
+            rawInput: { command: "echo hi" },
+            content: [{ type: "content", content: { type: "text", text: "Running..." } }],
+          });
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "bash-stream",
+            status: "completed",
+            rawInput: null,
+            content: [{ type: "content", content: { type: "text", text: "Running..." } }],
+            rawOutput: {
+              details: { processOutput: { stdout: "hi\nbye", stderr: "", exitCode: 0 } },
+            },
+          });
+          update({
+            sessionUpdate: "tool_call",
+            toolCallId: "tool-type-lock",
+            name: "custom_exec",
+            title: "custom_exec",
+            kind: "other",
+            status: "in_progress",
+          });
+          update({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tool-type-lock",
+            kind: "execute",
+            rawInput: { command: "echo locked" },
+            status: "completed",
+            content: [{ type: "content", content: { type: "text", text: "done" } }],
+          });
+          journal("streaming-bash", "streaming-bash-output", input);
+          text("streaming-bash-output", "ok");
+          result(id, { stopReason: "end_turn" });
+          break;
+        }
+        if (input === "slow durable turn") {
+          journal("slow-turn", "slow-turn-output", input, undefined, "running");
+          const waitForRelease = () => {
+            if (!existsSync("finish-slow-turn")) {
+              setTimeout(waitForRelease, 25);
+              return;
+            }
+            const db = new DatabaseSync(
+              join(process.env.MINIMAX_DATA_DIR, "v2", "sqlite", "runtime-state.sqlite"),
+            );
+            try {
+              db.exec(
+                "UPDATE local_runtime_turn_ingress SET status = 'completed' WHERE turn_id = 'slow-turn'",
+              );
+            } finally {
+              db.close();
+            }
+            text("slow-turn-output", "done");
+            result(id, { stopReason: "end_turn" });
+          };
+          waitForRelease();
           break;
         }
         if (input === "missing-message-id") {

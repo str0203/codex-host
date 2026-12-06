@@ -35,27 +35,39 @@ import { addHistoricalDelegations } from "./subagent-history.js";
 import { taskResultState } from "./subagents.js";
 
 const LOCATOR_KIND = "mcode-data-root-v1";
+const UNATTENDED_EXECUTION_POLICY = "unattended-full-access";
 
-export function sessionRef(id: string, root: string): NativeSessionRef {
+export function sessionRef(id: string, root: string, unattended = false): NativeSessionRef {
   if (!isSessionId(id)) throw historyError("Invalid MiniMax Code Session ID");
   return nativeSessionRefSchema.parse({
     harnessId: HARNESS_ID,
     nativeSessionId: id,
-    locator: { kind: LOCATOR_KIND, dataRoot: root },
+    locator: {
+      kind: LOCATOR_KIND,
+      dataRoot: root,
+      ...(unattended ? { executionPolicy: UNATTENDED_EXECUTION_POLICY } : {}),
+    },
     formatVersion: 1,
   });
+}
+
+export function sessionIsUnattended(ref: NativeSessionRef): boolean {
+  return record(ref.locator)?.executionPolicy === UNATTENDED_EXECUTION_POLICY;
 }
 
 export function validateSessionRef(ref: NativeSessionRef, root: string): string {
   const parsed = nativeSessionRefSchema.safeParse(ref);
   const locator = record(parsed.data?.locator);
+  const unattended = locator?.executionPolicy === UNATTENDED_EXECUTION_POLICY;
+  const expectedKeys = unattended ? 3 : 2;
   if (
     !parsed.success ||
     ref.harnessId !== HARNESS_ID ||
     !isSessionId(ref.nativeSessionId) ||
     locator?.kind !== LOCATOR_KIND ||
     locator.dataRoot !== root ||
-    Object.keys(locator).length !== 2
+    Object.keys(locator).length !== expectedKeys ||
+    ("executionPolicy" in locator && !unattended)
   ) {
     throw new MiniMaxError(
       "invalidRequest",

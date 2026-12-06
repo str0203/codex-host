@@ -999,3 +999,176 @@ test.each([
     error: { code: "sessionBusy", retryable },
   });
 });
+
+test("keeps tool Item types stable across streaming execute arguments and preserves non-prefix final output", async () => {
+  const session = value(await adapter.open({ kind: "create", cwd }));
+  const outputs = session.outputs[Symbol.asyncIterator]();
+  value(await session.execute(start("streaming bash")));
+  const result = await completed(outputs);
+  expect(result).toMatchObject({
+    outcome: { status: "succeeded" },
+    nativeTurnRef: { nativeTurnKey: "streaming-bash" },
+  });
+  const startedTypes = new Map<string, string>();
+  for (const output of result.items) {
+    if (output.kind !== "event") continue;
+    if (output.event.type === "item.started") {
+      startedTypes.set(output.event.item.itemId, output.event.item.type);
+    } else if (output.event.type === "item.completed") {
+      expect(output.event.snapshot.item.type).toBe(
+        startedTypes.get(output.event.snapshot.item.itemId),
+      );
+    }
+  }
+  expect(startedTypes.get("tool:bash-stream")).toBe("commandExecution");
+  expect(startedTypes.get("tool:tool-type-lock")).toBe("toolExecution");
+  // Do not stream preview text via output.append; otherwise non-prefix final processOutput would be dropped in live UI.
+  expect(
+    result.items.some(
+      (output) =>
+        output.kind === "event" &&
+        output.event.type === "item.updated" &&
+        output.event.itemId === "tool:bash-stream",
+    ),
+  ).toBe(false);
+  expect(result.items).toContainEqual(
+    expect.objectContaining({
+      event: expect.objectContaining({
+        type: "item.completed",
+        snapshot: expect.objectContaining({
+          item: expect.objectContaining({
+            type: "commandExecution",
+            itemId: "tool:bash-stream",
+            command: "echo hi",
+            output: "hi\nbye",
+            exitCode: 0,
+          }),
+          outcome: { status: "succeeded" },
+        }),
+      }),
+    }),
+  );
+  expect(result.items).toContainEqual(
+    expect.objectContaining({
+      event: expect.objectContaining({
+        type: "item.completed",
+        snapshot: expect.objectContaining({
+          item: expect.objectContaining({
+            type: "toolExecution",
+            itemId: "tool:tool-type-lock",
+            toolName: "custom_exec",
+            output: { content: [{ type: "text", text: "done" }] },
+          }),
+          outcome: { status: "succeeded" },
+        }),
+      }),
+    }),
+  );
+});
+
+test("supports unattended-full-access via bypassPermissions, publishes nativeRef before prompt returns, and restores mode on resume", async () => {
+  expect(
+    await adapter.open({
+      kind: "create",
+      cwd,
+      executionPolicy: "unattended-full-access",
+      permissionModeId: "auto",
+    }),
+  ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+  expect(
+    await adapter.open({ kind: "create", cwd, executionPolicy: "unattended-full-access" }),
+  ).toMatchObject({ ok: false, error: { code: "unsupported" } });
+  await writeFile(join(cwd, "bypass-permission"), "");
+  await writeFile(join(cwd, "unconfirmed-bypass"), "");
+  expect(
+    await adapter.open({ kind: "create", cwd, executionPolicy: "unattended-full-access" }),
+  ).toMatchObject({ ok: false, error: { code: "unsupported" } });
+  await rm(join(cwd, "unconfirmed-bypass"));
+  const session = value(
+    await adapter.open({ kind: "create", cwd, executionPolicy: "unattended-full-access" }),
+  );
+  expect(session.initialState.effectivePermissionModeId).toBe("bypassPermissions");
+  expect(
+    await session.execute({ type: "permissionMode.select", permissionModeId: "auto" }),
+  ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+  const outputs = session.outputs[Symbol.asyncIterator]();
+  value(await session.execute(start("slow durable turn")));
+  // Fixture blocks until finish-slow-turn is created, so session.state.changed must arrive mid-turn.
+  const published = await nextMatching(
+    outputs,
+    (output) =>
+      output.kind === "event" &&
+      (output.event.type === "session.state.changed" || output.event.type === "turn.completed"),
+  );
+  expect(published).toMatchObject({
+    kind: "event",
+    event: {
+      type: "session.state.changed",
+      state: {
+        effectivePermissionModeId: "bypassPermissions",
+        nativeRef: {
+          harnessId: "minimax-code",
+          nativeSessionId,
+          locator: {
+            kind: "mcode-data-root-v1",
+            dataRoot: data,
+            executionPolicy: "unattended-full-access",
+          },
+        },
+      },
+    },
+  });
+  await writeFile(join(cwd, "finish-slow-turn"), "");
+  const finished = await completed(outputs);
+  expect(finished).toMatchObject({
+    outcome: { status: "succeeded" },
+    nativeTurnRef: { nativeTurnKey: "slow-turn" },
+  });
+  const unattendedRef = session.initialState.nativeRef!;
+  await session.close();
+
+  expect(
+    await adapter.open({
+      kind: "resume",
+      cwd,
+      nativeRef: unattendedRef,
+      permissionModeId: "auto",
+    }),
+  ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+  await writeFile(join(cwd, "unconfirmed-bypass"), "");
+  expect(await adapter.open({ kind: "resume", cwd, nativeRef: unattendedRef })).toMatchObject({
+    ok: false,
+    error: { code: "unsupported" },
+  });
+  await rm(join(cwd, "unconfirmed-bypass"));
+
+  const resumedUnattended = value(
+    await adapter.open({
+      kind: "resume",
+      cwd,
+      nativeRef: unattendedRef,
+      knownTurnRefs: [finished.nativeTurnRef!],
+    }),
+  );
+  expect(resumedUnattended.initialState.effectivePermissionModeId).toBe("bypassPermissions");
+  expect(
+    await resumedUnattended.execute({ type: "permissionMode.select", permissionModeId: "auto" }),
+  ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+  await resumedUnattended.close();
+
+  const regularRef = {
+    ...unattendedRef,
+    locator: { kind: "mcode-data-root-v1", dataRoot: data },
+  };
+  const resumedHint = value(
+    await adapter.open({
+      kind: "resume",
+      cwd,
+      nativeRef: regularRef,
+      permissionModeId: "auto",
+      knownTurnRefs: [finished.nativeTurnRef!],
+    }),
+  );
+  expect(resumedHint.initialState.effectivePermissionModeId).toBe("auto");
+  await resumedHint.close();
+});

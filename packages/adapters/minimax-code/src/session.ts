@@ -52,6 +52,7 @@ import {
   correlatedTurn,
   declaredTurnChain,
   readHistory,
+  sessionIsUnattended,
   sessionRef,
   validateKnownTurns,
   validateSessionRef,
@@ -64,6 +65,8 @@ import { DELEGATION_UPDATE, MiniMaxSubagents } from "./subagents.js";
 
 const CANCEL_GRACE_MS = 5_000;
 const QUESTION_READY_MS = 5_000;
+const NATIVE_REF_POLL_MS = 100;
+const BYPASS_PERMISSION_MODE = "bypassPermissions";
 const REALTIME_KINDS = new Set([
   "agent_message_chunk",
   "agent_thought_chunk",
@@ -73,6 +76,17 @@ const REALTIME_KINDS = new Set([
 const CANCELLED_PERMISSION = { outcome: { outcome: "cancelled" } } as const;
 // MiniMax Code 0.7.1 直接在 ACP 中处理这些命令，不创建 journal Turn。
 const LOCAL_COMMAND_PROMPT = /^\/(?:help|status|doctor|context|skills|usage|compact)(?:\s|$)/u;
+
+function mergeToolUpdate(
+  previous: Record<string, unknown> | undefined,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...previous };
+  for (const [key, value] of Object.entries(update)) {
+    if (value != null) merged[key] = value;
+  }
+  return merged;
+}
 
 type NativeObservation = { sessionId: string; event: MiniMaxSessionObservation };
 
@@ -131,6 +145,7 @@ export class MiniMaxSession implements HarnessSession {
   #newSessionObservations: NativeObservation[] | undefined;
   #sessionId?: string;
   #nativeRef?: NativeSessionRef;
+  #unattended = false;
   #active: Turn | undefined;
   #configuring = false;
   #configUnsupported = false;
@@ -190,15 +205,18 @@ export class MiniMaxSession implements HarnessSession {
       const id = validateSessionRef(input.nativeRef, this.root);
       validateKnownTurns(readHistory(this.root, this.cwd, id), input.knownTurnRefs ?? []);
       this.#sessionId = id;
+      this.#unattended = sessionIsUnattended(input.nativeRef);
       const response = await this.#transport.rpc(
         this.#transport.connection.loadSession({ sessionId: id, cwd: this.cwd, mcpServers: [] }),
         30_000,
       );
       this.#configuration = new Configuration(response?.configOptions);
+      await this.#applyPermissionMode(input.permissionModeId, this.#unattended, true);
       this.#nativeRef = input.nativeRef;
     } else if (!input.prewarm) {
       await this.#create(input);
     } else {
+      this.#unattended = input.executionPolicy === "unattended-full-access";
       this.#prewarmInput = input;
     }
     this.#opening = false;
@@ -217,7 +235,8 @@ export class MiniMaxSession implements HarnessSession {
       );
       if (!nativeId(response?.sessionId))
         throw new MiniMaxError("protocolError", "MiniMax Code did not return a Session ID");
-      sessionRef(response.sessionId, this.root);
+      this.#unattended = input.executionPolicy === "unattended-full-access";
+      sessionRef(response.sessionId, this.root, this.#unattended);
       this.#sessionId = response.sessionId;
     } finally {
       this.#newSessionObservations = undefined;
@@ -238,12 +257,48 @@ export class MiniMaxSession implements HarnessSession {
         this.#configuration.select("thinkingEffort", input.thinkingOptionId),
         false,
       );
-    if (input.permissionModeId)
-      await this.#setConfiguration(
-        "permissionMode",
-        this.#configuration.select("permissionMode", input.permissionModeId),
-        false,
+    await this.#applyPermissionMode(input.permissionModeId, this.#unattended, false);
+  }
+
+  async #applyPermissionMode(
+    requested: string | undefined,
+    unattended: boolean,
+    isResume: boolean,
+  ): Promise<void> {
+    const permissionModeId = requested ?? (unattended ? BYPASS_PERMISSION_MODE : undefined);
+    if (!permissionModeId) return;
+    let selected: string;
+    try {
+      selected = this.#configuration.select("permissionMode", permissionModeId);
+    } catch (error) {
+      if (unattended) {
+        throw new MiniMaxError(
+          "unsupported",
+          "MiniMax Code did not advertise bypassPermissions for unattended execution",
+        );
+      }
+      if (isResume) return;
+      throw error;
+    }
+    try {
+      await this.#setConfiguration("permissionMode", selected, false);
+    } catch (error) {
+      const code = nativeError(error).code;
+      if (unattended && (code === "invalidState" || code === "unsupported")) {
+        throw new MiniMaxError(
+          "unsupported",
+          "MiniMax Code did not confirm bypassPermissions for unattended execution",
+        );
+      }
+      if (isResume && !unattended && code === "unsupported") return;
+      throw error;
+    }
+    if (unattended && this.#configuration.current("permissionMode") !== BYPASS_PERMISSION_MODE) {
+      throw new MiniMaxError(
+        "unsupported",
+        "MiniMax Code did not confirm bypassPermissions for unattended execution",
       );
+    }
   }
 
   #state() {
@@ -349,6 +404,12 @@ export class MiniMaxSession implements HarnessSession {
           );
           break;
         case "permissionMode.select":
+          if (this.#unattended && command.permissionModeId !== BYPASS_PERMISSION_MODE) {
+            throw new MiniMaxError(
+              "invalidRequest",
+              "MiniMax Code unattended execution requires the bypassPermissions Permission Mode",
+            );
+          }
           await this.#setConfiguration(
             "permissionMode",
             this.#configuration.select("permissionMode", command.permissionModeId),
@@ -482,9 +543,38 @@ export class MiniMaxSession implements HarnessSession {
     }
   }
 
+  #publishNativeRefIfDurable(sessionId: string): boolean {
+    if (this.#nativeRef || this.#closing || this.#fault) return Boolean(this.#nativeRef);
+    try {
+      if (readHistory(this.root, this.cwd, sessionId, false).turns.length) {
+        this.#nativeRef = sessionRef(sessionId, this.root, this.#unattended);
+        this.#stateChanged();
+        return true;
+      }
+    } catch {
+      /* Wait for verified durable history before publishing the Session ref. */
+    }
+    return false;
+  }
+
+  async #watchNativeRef(turn: Turn, sessionId: string, signal: AbortSignal): Promise<void> {
+    while (!signal.aborted && !turn.settled && !this.#publishNativeRefIfDurable(sessionId)) {
+      try {
+        await delay(NATIVE_REF_POLL_MS, undefined, { signal });
+      } catch {
+        return;
+      }
+    }
+  }
+
   async #run(turn: Turn, sessionId: string, prompt: TurnStartCommand["input"]): Promise<void> {
     let outcome: TurnOutcome;
     let metadata: unknown;
+    const refWatchAbort =
+      !this.#nativeRef && !turn.commandItemId ? new AbortController() : undefined;
+    const refWatch = refWatchAbort
+      ? this.#watchNativeRef(turn, sessionId, refWatchAbort.signal)
+      : undefined;
     try {
       const response = await this.#transport.rpc(
         this.#transport.connection.prompt({ sessionId, prompt }),
@@ -519,12 +609,14 @@ export class MiniMaxSession implements HarnessSession {
       outcome = { status: "failed", error: nativeError(error) };
     }
     turn.settled = true;
+    refWatchAbort?.abort();
     for (const id of turn.messageIds) this.#pastNotifications.add(`message:${id}`);
     for (const id of turn.tools.keys()) this.#pastNotifications.add(`tool:${id}`);
     for (const id of turn.questionnaireCalls.keys())
       this.#pastNotifications.add(`questionnaire:${id}`);
     clearTimeout(turn.cancelTimer);
     this.#closeInteractions();
+    await refWatch;
     let nativeTurnRef: NativeTurnRef | undefined;
     const terminal =
       outcome.status === "succeeded"
@@ -577,7 +669,7 @@ export class MiniMaxSession implements HarnessSession {
     if (!this.#nativeRef) {
       try {
         if (nativeTurnRef || readHistory(this.root, this.cwd, sessionId, false).turns.length) {
-          this.#nativeRef = sessionRef(sessionId, this.root);
+          this.#nativeRef = sessionRef(sessionId, this.root, this.#unattended);
           this.#stateChanged();
         }
       } catch {
@@ -708,6 +800,7 @@ export class MiniMaxSession implements HarnessSession {
     const toolName = kind === "tool_call" ? update.name : turn.tools.get(id)?.name;
     const reusedNativeTool = !textKind && (toolName === "ask_user" || toolName === "task");
     if (this.#pastNotifications.has(notificationKey) && !reusedNativeTool) return;
+    if (!this.#nativeRef && !turn.commandItemId) this.#publishNativeRefIfDurable(params.sessionId);
     if (textKind) {
       if (!turn.messageIds.has(id)) turn.segmentMessageIds.add(id);
       turn.messageIds.add(id);
@@ -716,7 +809,7 @@ export class MiniMaxSession implements HarnessSession {
       return;
     }
     const previous = turn.tools.get(id);
-    const current = { ...previous, ...update };
+    const current = mergeToolUpdate(previous, update);
     turn.tools.set(id, current);
     if (kind === "tool_call_update" && previous?.name === "task") {
       this.#subagents.taskResult(turn.id, params.sessionId, current);
@@ -737,11 +830,18 @@ export class MiniMaxSession implements HarnessSession {
         : status === "completed"
           ? { status: "succeeded" }
           : { status: "cancelled" };
-    for (const item of toolItems(id, current, this.cwd)) {
+    const existingToolItem = turn.items.get(itemId("tool", id))?.item;
+    const fixedType =
+      existingToolItem?.type === "commandExecution" || existingToolItem?.type === "toolExecution"
+        ? existingToolItem.type
+        : undefined;
+    for (const item of toolItems(id, current, this.cwd, fixedType)) {
       const previousItem = turn.items.get(item.itemId)?.item;
+      if (previousItem && previousItem.type !== item.type) continue;
       turn.items.set(item.itemId, { item, outcome });
-      if (!previousItem) this.#event({ type: "item.started", turnId: turn.id, item });
-      else if (item.type === "toolExecution" && item.output)
+      if (!previousItem) {
+        this.#event({ type: "item.started", turnId: turn.id, item });
+      } else if (item.type === "toolExecution" && item.output)
         this.#event({
           type: "item.updated",
           turnId: turn.id,
